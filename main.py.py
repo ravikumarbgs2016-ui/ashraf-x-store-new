@@ -2082,15 +2082,16 @@ def ui_button(text, callback_data=None, url=None, style=None, custom_icon_id=Non
     if url is not None:
         kwargs["url"] = url
 
-    api_kwargs = dict(kwargs.get("api_kwargs", {}))
+    # python-telegram-bot 22.7+ exposes these Bot API 9.4 fields directly.
+    # Use the typed arguments rather than relying on undocumented passthrough.
     if style:
-        api_kwargs["style"] = style
+        kwargs["style"] = style
 
     icon_id = custom_icon_id or button_icon_id(text)
     if icon_id:
-        api_kwargs["icon_custom_emoji_id"] = icon_id
-        # When an explicit custom icon is supplied, the old Unicode icon is
-        # replaced rather than displayed alongside it.
+        kwargs["icon_custom_emoji_id"] = str(icon_id)
+        # Telegram renders the custom icon before the label, so remove the
+        # ordinary Unicode prefix to avoid showing both icons together.
         if custom_icon_id:
             first = str(text)[:1]
             if first and first not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ":
@@ -2101,8 +2102,6 @@ def ui_button(text, callback_data=None, url=None, style=None, custom_icon_id=Non
                     text = str(text)[len(emoji):].lstrip()
                     break
 
-    if api_kwargs:
-        kwargs["api_kwargs"] = api_kwargs
     return InlineKeyboardButton(text, **kwargs)
 
 def green(text, callback_data=None, url=None, **kwargs):
@@ -2492,9 +2491,12 @@ async def admin_emoji_view(query, context):
     text=("🎨 *CUSTOM EMOJI IDs*\n━━━━━━━━━━━━━━━━━━━━\n"
           "These IDs control the custom icons used across the store UI.\n\n")
     for k,v in CUSTOM_EMOJI_IDS.items(): text += f"`{k}` → `{v}`\n"
+    text += ("\nTo set an animated emoji: tap a slot below, then send that custom emoji "
+             "from your Telegram Premium emoji panel. The bot reads its real ID automatically.\n"
+             "You can also paste a numeric custom emoji ID if needed.")
     kb=[]
     for k in CUSTOM_EMOJI_IDS:
-        kb.append([blue(f"✏️ {k}",callback_data=f"adm_emoji_{k}")])
+        kb.append([blue(f"✏️ Set {k}",callback_data=f"adm_emoji_{k}")])
     kb.append([blue("‹ Admin Panel",callback_data="admin_panel")])
     await safe_edit_or_resend(query,context,text,InlineKeyboardMarkup(kb))
 
@@ -2850,7 +2852,13 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("adm_emoji_"):
         if is_admin(user):
             key=data[len("adm_emoji_"):]; context.user_data["waiting_for"]="admin_emoji"; context.user_data["admin_emoji_key"]=key
-            await safe_edit_or_resend(query,context,f"🎨 Send the Telegram custom emoji ID for `{key}`:",InlineKeyboardMarkup([[red("❌ Cancel",callback_data="adm_emojis")]]))
+            await safe_edit_or_resend(
+                query, context,
+                f"🎨 Send ONE animated custom emoji for `{key}` from your Telegram Premium emoji panel.\n\n"
+                "Do not type its name. Send the emoji itself. I will detect and save its ID automatically.\n"
+                "Or paste a numeric custom emoji ID.",
+                InlineKeyboardMarkup([[red("❌ Cancel",callback_data="adm_emojis")]])
+            )
         return
 
     if data == "adm_maintenance_on":
@@ -3795,14 +3803,42 @@ async def handle_admin_text_inputs(update: Update, context: ContextTypes.DEFAULT
 
     if waiting == "admin_emoji":
         try:
-            key=context.user_data["admin_emoji_key"]
-            if key not in CUSTOM_EMOJI_IDS: raise ValueError
-            CUSTOM_EMOJI_IDS[key]=value
+            key = context.user_data.get("admin_emoji_key")
+            if key not in CUSTOM_EMOJI_IDS:
+                raise ValueError("unknown emoji slot")
+
+            # Telegram includes the real custom_emoji_id in the entity when
+            # an admin sends an animated emoji from the Premium emoji picker.
+            custom_entities = [
+                entity for entity in (update.message.entities or [])
+                if str(getattr(entity, "type", "")) in {"custom_emoji", "MessageEntityType.CUSTOM_EMOJI"}
+                and getattr(entity, "custom_emoji_id", None)
+            ]
+            if len(custom_entities) == 1:
+                emoji_id = str(custom_entities[0].custom_emoji_id)
+            elif len(custom_entities) > 1:
+                await update.message.reply_text("❌ Please send only ONE animated custom emoji at a time.")
+                return
+            else:
+                emoji_id = value.strip()
+                if not emoji_id.isdigit():
+                    await update.message.reply_text(
+                        "❌ I could not detect a Telegram custom emoji. Send one directly from your Premium emoji panel."
+                    )
+                    return
+
+            CUSTOM_EMOJI_IDS[key] = emoji_id
             refresh_emoji_map()
-            update_setting(f"emoji_{key}",value)
-            context.user_data["waiting_for"]=None
-            await update.message.reply_text("✅ Custom emoji ID saved.")
-        except Exception: await update.message.reply_text("❌ Invalid custom emoji ID.")
+            update_setting(f"emoji_{key}", emoji_id)
+            context.user_data["waiting_for"] = None
+            context.user_data.pop("admin_emoji_key", None)
+            await update.message.reply_text(
+                f"✅ Animated custom emoji saved for `{key}`.\nID: `{emoji_id}`",
+                parse_mode="Markdown"
+            )
+        except Exception as exc:
+            print(f"[EMOJI] Save failed: {exc}", flush=True)
+            await update.message.reply_text("❌ Could not save this custom emoji. Please try again.")
         return
 
     if waiting == "new_tutorial_url":
