@@ -2142,6 +2142,33 @@ def generate_upi_qr_url(upi_id, amount, order_id):
     )
 
 
+# ---------------- PRODUCT / CATEGORY VISUAL MANAGER ----------------
+# Telegram file_id values are stored in SQLite settings/catalog JSON (not local disk),
+# so uploaded logos remain reusable across Render restarts while the bot token stays the same.
+CATEGORY_DEFAULTS = {
+    "non_root": "🤖 Non Root", "root": "🧟 Root Device", "ios": " iOS - iPhone",
+    "pc": "💻 PC - Computer", "guild": "🌟 Guild Glory Bot",
+}
+
+def product_categories(name, product):
+    explicit = product.get("shop_categories")
+    if isinstance(explicit, list) and explicit:
+        return [x for x in explicit if x in CATEGORY_DEFAULTS]
+    value = str(name).lower()
+    result = []
+    if any(x in value for x in ("ios", "iphone", "ipad")): result.append("ios")
+    if any(x in value for x in ("pc", "computer")): result.append("pc")
+    if any(x in value for x in ("non root", "nonroot", "apkmod")): result.append("non_root")
+    if "root" in value and "non root" not in value and "nonroot" not in value: result.append("root")
+    if "guild" in value or "glory bot" in value: result.append("guild")
+    return list(dict.fromkeys(result))
+
+def category_logo_file_id(slug):
+    return get_setting(f"category_logo_{slug}") or ""
+
+def product_logo_file_id(product):
+    return str(product.get("logo_file_id") or category_logo_file_id((product_categories("", product) or [""])[0]) or "")
+
 # ---------------- RAFI-STYLE SHOP NAVIGATION ----------------
 SHOP_CATEGORIES = [
     ("non_root", "🤖 Non Root"),
@@ -2152,21 +2179,7 @@ SHOP_CATEGORIES = [
 ]
 
 def product_shop_categories(name, product):
-    """Return all matching shop sections; dual-platform products appear in both."""
-    value = str(name).lower()
-    pid = int(product.get("product_id", 0) or 0)
-    result = []
-    if "pc" in value or "computer" in value:
-        result.append("pc")
-    if any(token in value for token in ("ios", "iphone", "ipad")):
-        result.append("ios")
-    if "non root" in value or "nonroot" in value or "apkmod" in value:
-        result.append("non_root")
-    if "root" in value and "non root" not in value and "nonroot" not in value:
-        result.append("root")
-    # A few catalog entries use platform-neutral naming. Do not silently
-    # classify them into every device section; leave them out pending admin mapping.
-    return list(dict.fromkeys(result))
+    return product_categories(name, product)
 
 async def show_shop_categories(query, context):
     context.user_data.pop("shop_category", None)
@@ -2198,10 +2211,16 @@ async def show_category_products(query, context, slug):
         "📦 *Pick what you want 👇*\n"
         "_Tap any product to see options._"
     )
-    kb = [[blue(f"🛒 {name}", callback_data=f"prod_{index}")] for index, name, _ in items]
+    kb = [[blue(f"{product.get('logo_emoji') or '🛒'} {name}", callback_data=f"prod_{index}")] for index, name, product in items]
     if not items:
         text += "\n\n_This category is being prepared. Check back soon._"
     kb.append([green("⬅️ Categories", callback_data="btn_shop")])
+    logo_id = category_logo_file_id(slug)
+    if logo_id:
+        try:
+            await context.bot.send_photo(chat_id=query.message.chat_id, photo=logo_id, caption=category)
+        except Exception as exc:
+            print(f"[UI] category logo send failed for {slug}: {exc}", flush=True)
     await safe_edit_or_resend(query, context, text, InlineKeyboardMarkup(kb))
 
 # ---------------- START / ADMIN ----------------
@@ -2225,6 +2244,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if token.startswith("ref_"):
             try:
                 register_referral(user.id, int(token[4:]))
+            except (TypeError, ValueError):
+                pass
+
+    # Product deep-link: https://t.me/<bot>?start=product_<product_id>
+    # Resolve by the current catalog ID; never accept price/variant values from a URL.
+    if context.args:
+        token = str(context.args[0]).strip()
+        if token.startswith("product_"):
+            try:
+                requested_pid = int(token.split("_", 1)[1])
+                found = next(((i, n, p) for i, (n, p) in enumerate(catalog_products())
+                              if int(p.get("product_id", -1)) == requested_pid and product_enabled(p)), None)
+                if found:
+                    idx, pname, product = found
+                    plans = product.get("plans", [])
+                    detail = f"🔑 *{pname}*\n━━━━━━━━━━━━━━━━━━━━\n\n📦 *Plans & Pricing:*\n"
+                    kb = []
+                    for pi, plan in enumerate(plans):
+                        if not plan_can_be_selected(plan): continue
+                        price = wallet_price_usd(plan, user.id)
+                        detail += f"• {plan.get('duration','Plan')} — ${price:.2f}\n"
+                        kb.append([green(f"🛒 Buy {plan.get('duration','Plan')} — ${price:.2f}", callback_data=f"select_{idx}_{pi}")])
+                    kb.append([blue("📁 Files & Setup", url=product_files_setup_url(pname))])
+                    kb.append([blue("‹ Main Menu", callback_data="main_menu")])
+                    logo = product_logo_file_id(product)
+                    if logo:
+                        try: await update.message.reply_photo(photo=logo, caption=pname)
+                        except Exception as exc: print(f"[UI] product logo send failed: {exc}", flush=True)
+                    await update.message.reply_text(ui_html(detail), reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+                    return
             except (TypeError, ValueError):
                 pass
 
@@ -2308,6 +2357,7 @@ async def admin_panel_view(query, context):
         [blue("📋 Orders / Payments", callback_data="adm_orders")],
         [blue("⚙️ Store Settings", callback_data="adm_settings")],
         [blue("🎨 Custom Emoji IDs", callback_data="adm_emojis")],
+        [blue("🖼️ Product / Category Logos", callback_data="adm_logos")],
         [blue("‹ Back to Main Menu", callback_data="main_menu")],
     ]
     await safe_edit_or_resend(query, context, text, InlineKeyboardMarkup(kb))
@@ -2334,6 +2384,7 @@ async def admin_product_detail(query, context, index):
           f"Product ID: `{product.get('product_id','-')}`\n"
           f"Status: {product_status_emoji(product)} `{status}`\n"
           f"Status Emoji: `{product_status_emoji(product)}`\n"
+          f"Shop Categories: `{', '.join(product_categories(name, product)) or 'Not mapped'}`\n"
           f"Files/Setup Link: `{product.get('setup_url') or 'Using default store link'}`\n\n*Plans:*\n")
     kb=[]
     for j,plan in enumerate(product.get("plans",[])):
@@ -2346,6 +2397,7 @@ async def admin_product_detail(query, context, index):
         [green("➕ Add Plan", callback_data=f"adm_add_plan_{index}")],
         [blue("✏️ Status Emoji", callback_data=f"adm_status_emoji_{index}")],
         [blue("📁 Set Product Files/Telegram Link", callback_data=f"adm_setup_url_{index}")],
+        [blue("🗂️ Set Shop Categories", callback_data=f"adm_product_cats_{index}")],
     ]
     if product.get("removed", False):
         kb.append([green("♻️ Restore Product", callback_data=f"adm_restore_{index}")])
@@ -2446,12 +2498,23 @@ async def admin_emoji_view(query, context):
     kb.append([blue("‹ Admin Panel",callback_data="admin_panel")])
     await safe_edit_or_resend(query,context,text,InlineKeyboardMarkup(kb))
 
+async def admin_logo_view(query, context):
+    text = ("🖼️ *LOGO & CATEGORY MANAGER*\n━━━━━━━━━━━━━━━━━━━━\n"
+            "Product logo: choose a product, then send a photo.\n"
+            "Category default: new products can inherit the selected category logo.\n\n"
+            "Photo uploads are stored as Telegram file_id values, not temporary Render files.")
+    kb = [[blue(label, callback_data=f"adm_catlogo_{slug}")] for slug, label in SHOP_CATEGORIES]
+    kb.append([green("🛍️ Set Product Logo", callback_data="adm_product_logo")])
+    kb.append([blue("‹ Admin Panel", callback_data="admin_panel")])
+    await safe_edit_or_resend(query, context, text, InlineKeyboardMarkup(kb))
+
 # ---------------- BUTTON HANDLER ----------------
 
 def clear_admin_input_state(context):
     """Clear any pending Admin Panel text prompt and its temporary selectors."""
     for key in (
         "waiting_for",
+        "waiting_for_photo",
         "admin_wallet_user",
         "admin_product_index",
         "admin_plan_index",
@@ -2472,7 +2535,7 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if (
         data in {
             "admin_panel", "adm_products", "adm_users", "adm_orders",
-            "adm_settings", "adm_emojis", "main_menu",
+            "adm_settings", "adm_emojis", "adm_logos", "main_menu",
         }
         or data.startswith(("adm_user_", "adm_prod_", "adm_plan_"))
     ):
@@ -2521,6 +2584,37 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "adm_emojis":
         if is_admin(user): await admin_emoji_view(query,context)
+        return
+
+    if data == "adm_logos":
+        if is_admin(user): await admin_logo_view(query, context)
+        return
+
+    if data.startswith("adm_catlogo_"):
+        if is_admin(user):
+            slug = data[len("adm_catlogo_"):]
+            if slug not in CATEGORY_DEFAULTS:
+                await query.answer("Invalid category.", show_alert=True); return
+            context.user_data["waiting_for_photo"] = {"kind": "category", "slug": slug}
+            await safe_edit_or_resend(query, context, f"🖼️ Send the new default logo photo for *{CATEGORY_DEFAULTS[slug]}*. Send /cancel to cancel.", InlineKeyboardMarkup([[red("Cancel", callback_data="adm_logos")]]))
+        return
+
+    if data == "adm_product_logo":
+        if is_admin(user):
+            kb = [[blue(name, callback_data=f"adm_setprodlogo_{i}")] for i, (name, _) in enumerate(catalog_products())]
+            kb.append([blue("‹ Logos", callback_data="adm_logos")])
+            await safe_edit_or_resend(query, context, "Choose the product whose logo you want to upload:", InlineKeyboardMarkup(kb))
+        return
+
+    if data.startswith("adm_setprodlogo_"):
+        if is_admin(user):
+            try:
+                pidx = int(data.rsplit("_", 1)[1]); name = admin_product_name(pidx)
+                if not name: raise ValueError
+                context.user_data["waiting_for_photo"] = {"kind": "product", "index": pidx}
+                await safe_edit_or_resend(query, context, f"🖼️ Send the logo photo for *{name}*. Send /cancel to cancel.", InlineKeyboardMarkup([[red("Cancel", callback_data="adm_logos")]]))
+            except Exception:
+                await query.answer("Product not found.", show_alert=True)
         return
 
     if data == "adm_add_balance":
@@ -2607,6 +2701,58 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_admin(user):
             pidx=int(data.split("_")[-1]); context.user_data["waiting_for"]="admin_add_plan"; context.user_data["admin_product_index"]=pidx
             await safe_edit_or_resend(query,context,"➕ Send plan:\n`Duration | Variant ID | USD Price | INR Price`",InlineKeyboardMarkup([[red("❌ Cancel",callback_data=f"adm_prod_{pidx}")]]))
+        return
+
+    if data.startswith("adm_product_cats_"):
+        if is_admin(user):
+            try:
+                pidx = int(data.rsplit("_", 1)[1]); pname = admin_product_name(pidx)
+                if not pname: raise ValueError
+                selected = product_categories(pname, STORE_PRODUCTS[pname])
+                kb = []
+                for slug, label in SHOP_CATEGORIES:
+                    mark = "✅ " if slug in selected else "▫️ "
+                    kb.append([blue(mark + label, callback_data=f"adm_togglecat_{pidx}_{slug}")])
+                kb.append([green("💾 Save Categories", callback_data=f"adm_savecats_{pidx}")])
+                kb.append([blue("‹ Product", callback_data=f"adm_prod_{pidx}")])
+                context.user_data[f"admin_cat_selection_{pidx}"] = selected
+                await safe_edit_or_resend(query, context, f"🗂️ Choose one or more shop categories for *{pname}*:", InlineKeyboardMarkup(kb))
+            except Exception:
+                await query.answer("Product not found.", show_alert=True)
+        return
+
+    if data.startswith("adm_togglecat_"):
+        if is_admin(user):
+            try:
+                _, _, pidx, slug = data.split("_")
+                pidx = int(pidx)
+                if slug not in CATEGORY_DEFAULTS: raise ValueError
+                selected = context.user_data.setdefault(f"admin_cat_selection_{pidx}", [])
+                if slug in selected: selected.remove(slug)
+                else: selected.append(slug)
+                pname = admin_product_name(pidx)
+                kb = []
+                for cslug, label in SHOP_CATEGORIES:
+                    mark = "✅ " if cslug in selected else "▫️ "
+                    kb.append([blue(mark + label, callback_data=f"adm_togglecat_{pidx}_{cslug}")])
+                kb += [[green("💾 Save Categories", callback_data=f"adm_savecats_{pidx}")], [blue("‹ Product", callback_data=f"adm_prod_{pidx}")]]
+                await safe_edit_or_resend(query, context, f"🗂️ Choose categories for *{pname}*:", InlineKeyboardMarkup(kb))
+            except Exception:
+                await query.answer("Invalid category selection.", show_alert=True)
+        return
+
+    if data.startswith("adm_savecats_"):
+        if is_admin(user):
+            try:
+                pidx = int(data.rsplit("_", 1)[1]); pname = admin_product_name(pidx)
+                selected = context.user_data.pop(f"admin_cat_selection_{pidx}", [])
+                if not pname or not selected: raise ValueError
+                STORE_PRODUCTS[pname]["shop_categories"] = selected
+                save_catalog()
+                await query.answer("Categories saved.", show_alert=True)
+                await admin_product_detail(query, context, pidx)
+            except Exception:
+                await query.answer("Select at least one category.", show_alert=True)
         return
 
     if data.startswith("adm_setup_url_"):
@@ -2829,6 +2975,12 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         back_slug = context.user_data.get("shop_category")
         back_callback = f"shopcat_{back_slug}" if back_slug in dict(SHOP_CATEGORIES) else "btn_shop"
         kb.append([green("⬅️ All Products", callback_data=back_callback)])
+        logo_id = product_logo_file_id(STORE_PRODUCTS[product_name])
+        if logo_id:
+            try:
+                await context.bot.send_photo(chat_id=query.message.chat_id, photo=logo_id, caption=product_name)
+            except Exception as exc:
+                print(f"[UI] product logo send failed for {product_name}: {exc}", flush=True)
         await safe_edit_or_resend(query, context, text, InlineKeyboardMarkup(kb))
         return
 
@@ -3421,6 +3573,38 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- ADMIN TEXT INPUT ----------------
 
+async def handle_admin_photo_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    pending = context.user_data.get("waiting_for_photo")
+    if not pending:
+        return
+    if not update.message or not update.message.photo:
+        return
+    file_id = update.message.photo[-1].file_id
+    try:
+        if pending.get("kind") == "category":
+            slug = pending.get("slug")
+            if slug not in CATEGORY_DEFAULTS: raise ValueError("invalid category")
+            update_setting(f"category_logo_{slug}", file_id)
+            msg = f"✅ Default category logo saved: {CATEGORY_DEFAULTS[slug]}"
+        elif pending.get("kind") == "product":
+            idx = int(pending.get("index", -1)); name = admin_product_name(idx)
+            if not name: raise ValueError("product not found")
+            STORE_PRODUCTS[name]["logo_file_id"] = file_id
+            save_catalog()
+            msg = f"✅ Product logo saved: {name}"
+        else:
+            raise ValueError("unknown upload type")
+        context.user_data.pop("waiting_for_photo", None)
+        await update.message.reply_text(msg)
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Logo save failed: {exc}")
+
+async def cancel_admin_photo_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_admin(update.effective_user) and context.user_data.pop("waiting_for_photo", None):
+        await update.message.reply_text("Logo upload cancelled.")
+
 async def handle_admin_text_inputs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
         return
@@ -3524,7 +3708,7 @@ async def handle_admin_text_inputs(update: Update, context: ContextTypes.DEFAULT
             if any(int(pl.get("variant_id", -1)) == variant_id for pr in STORE_PRODUCTS.values() for pl in pr.get("plans", [])):
                 raise ValueError("duplicate variant id")
             if pname not in STORE_PRODUCTS:
-                STORE_PRODUCTS[pname]={"product_id":product_id,"plans":[]}
+                STORE_PRODUCTS[pname]={"product_id":product_id,"plans":[],"shop_categories":product_categories(pname,{})}
             elif int(STORE_PRODUCTS[pname].get("product_id", product_id)) != product_id:
                 raise ValueError("product id mismatch")
             STORE_PRODUCTS[pname].setdefault("plans",[]).append({"code":duration.lower().replace(" ",""),"duration":duration,"variant_id":variant_id,"usd":round(usd_value,2),"inr":int(round(inr_value)),"price_override":True})
@@ -3719,7 +3903,9 @@ if __name__ == "__main__":
 
         application.add_handler(CommandHandler("start", start))
         application.add_handler(CommandHandler("addbalance", add_balance_command))
+        application.add_handler(CommandHandler("cancel", cancel_admin_photo_upload))
         application.add_handler(CallbackQueryHandler(button_click))
+        application.add_handler(MessageHandler(filters.PHOTO, handle_admin_photo_upload))
         application.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_text_inputs)
         )
