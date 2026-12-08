@@ -1655,8 +1655,17 @@ async def fulfill_razorpay_qr(qr_id):
                 if not isinstance(payment, dict):
                     continue
                 p_status = str(payment.get("status", "")).lower()
-                p_amount = int(payment.get("amount", 0) or 0)
-                if p_status == "captured" and p_amount == paid_amount_paise:
+                p_currency = str(payment.get("currency", "") or "").upper()
+                try:
+                    p_amount = int(payment.get("amount", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    p_status == "captured"
+                    and p_currency == "INR"
+                    and p_amount == paid_amount_paise
+                    and str(payment.get("id") or "").strip()
+                ):
                     matched_payment = payment
                     break
 
@@ -2439,10 +2448,35 @@ async def admin_emoji_view(query, context):
 
 # ---------------- BUTTON HANDLER ----------------
 
+def clear_admin_input_state(context):
+    """Clear any pending Admin Panel text prompt and its temporary selectors."""
+    for key in (
+        "waiting_for",
+        "admin_wallet_user",
+        "admin_product_index",
+        "admin_plan_index",
+        "admin_setup_product_index",
+        "admin_status_product_index",
+        "admin_emoji_key",
+    ):
+        context.user_data.pop(key, None)
+
+
 async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+
+    # These callbacks leave the current text-entry prompt or are explicit
+    # Cancel destinations. Clear it before rendering the destination screen.
+    if (
+        data in {
+            "admin_panel", "adm_products", "adm_users", "adm_orders",
+            "adm_settings", "adm_emojis", "main_menu",
+        }
+        or data.startswith(("adm_user_", "adm_prod_", "adm_plan_"))
+    ):
+        clear_admin_input_state(context)
     user = update.effective_user
     user_row = get_user_data(user.id, user.username)
     balance = user_row[2]
